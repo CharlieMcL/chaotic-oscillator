@@ -1,0 +1,31 @@
+# LTspice scratch & heavy waveform exports
+*.raw
+*.op.raw
+*.fft
+*.log
+*.net
+*.db
+data/*.txt
+data/*.csv
+# Uncomment to track the single nominal validation export:
+# !data/osc_core_50_150ms.txt
+
+# Run outputs from Python
+data/*.npz
+figures/diag/
+
+# Docs (only keep this block if docs/ holds local PDFs/scratch notes)
+docs/*
+!docs/run_log.md
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

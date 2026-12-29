@@ -1,0 +1,6 @@
+# Core dependencies for python/twin_t_dae.py (Python 3.10+ recommended)
+# Overwrite with exact pins from your environment before committing:
+#   python -c "import numpy as n, scipy as s, matplotlib as m; open('requirements.txt','w',encoding='utf-8').write(f'numpy=={n.__version__}\nscipy=={s.__version__}\nmatplotlib=={m.__version__}\n')"
+numpy
+scipy
+matplotlib
