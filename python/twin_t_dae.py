@@ -1,27 +1,121 @@
 """
-Index-1 DAE & optional stiff-ODE solver for the parallel-diode chaotic Twin-T oscillator.
+twin_t_dae.py -- Index-1 DAE (and optional stiff-ODE) solver for the
+shunt-diode chaotic Twin-T oscillator.
 
-Canonical numbering follows the full-chain .asc:
-    R1 = 120 kOhm (VB -- V1)       C1 = 12 nF  (V1 -- GND)
-    R2 = 120 kOhm (VC -- V1)       C2 = 3.3 nF (VC -- V2)
-    R3 = 220 Ohm  (V2 -- GND)      C3 = 3.3 nF (V2 -- VB)
-    R4 = 6.8 kOhm (VCC -- VC)      C4 = 90 pF  (VC -- VA)
-    R5 = 10 kOhm  (VA -- GND)      Q1 = BC547C
-    R7 = 10 kOhm  (VC -- D3 anode) D3 = 1N4148 (cathode -- V1)
+Overview
+--------
+This module is the physics core for the standalone oscillator model and
+validation suite. Rather than handing the full nodal circuit to a black-box
+ODE solver (or linearising around forward-active bias), the four capacitor
+voltages form the state vector and the collector voltage VC is kept as an
+algebraic variable solved at every RHS evaluation via safeguarded 1D Newton.
+In accordance with the attractor, Q1 drifts into soft saturation near its
+voltage troughs and D3 sees strong forward bias, so the model keeps static
+Gummel-Poon physics (reverse injection, non-ideal recombination, Early and
+high-injection base charge, internal RB/RE/RC drops), lumped B-C depletion
+capacitance (CJC), and an exact Lambert-W / Wright-omega solution for the
+R7-D3 branch.
+
+Component numbering follows the full-chain LTspice schematic:
+    R1 = 120 kOhm (VB -- V1)        C1 = 12 nF  (V1 -- GND)
+    R2 = 120 kOhm (VC -- V1)        C2 = 3.3 nF (VC -- V2)
+    R3 = 220 Ohm  (V2 -- GND)       C3 = 3.3 nF (V2 -- VB)
+    R4 = 6.8 kOhm (VCC -- VC)       C4 = 90 pF  (VC -- VA)
+    R5 = 10 kOhm  (VA -- GND)       Q1 = BC547C
+    R7 = 10 kOhm  (VC -- D3 anode)  D3 = 1N4148 (cathode -- V1)
 
 Standalone .asc mapping: R2->R3, R3->R4, R4->R5, R5->R2, R6->R7, D1->D3.
 
-State vector:
-    x1 = V1,  x2 = VC - V2,  x3 = V2 - VB,  x4 = VC - VA
-Algebraic variable:
-    VC  (solved from g(x, VC) = 0 via safeguarded analytical Newton)
+State vector:       x = [V1, VC - V2, V2 - VB, VC - VA]
+Algebraic variable: VC  (from KCL at the supernode giving g(x, VC) = 0)
+
+Code Layout & Contents
+----------------------
+1. Constants & Parameters
+   - K_B, Q_E and CircuitParams dataclass (all SI units, T_C = 27 C).
+   - Passive values, BC547C parameters from LTspice standard.bjt, 1N4148
+     static parameters from standard.dio, and five ablation toggles
+     (include_soft_sat, include_recomb, include_gp_qb, include_term_r,
+     include_cjc). Note that include_cjc defaults to False for CLI backwards
+     compatibility; pass include_cjc=True explicitly for the validated model.
+
+2. Device Models
+   - _safe_exp()    : C1-smooth exp with linear continuation to avoid overflow.
+   - cjc_cap()      : SPICE B-C depletion capacitance (linearised past FC*VJC).
+   - diode_branch() : Exact R7 + D3 current and conductance via wrightomega().
+   - _gp_core()     : Intrinsic static Gummel-Poon (I_C, I_B) and 4 partials.
+   - bjt_currents() : Wraps _gp_core(); optionally solves RB/RE/RC drops with
+                      damped 2x2 Newton and implicit differentiation wrt VC.
+
+3. DAE Constraint & State RHS
+   - vc_constraint()      : Supernode KCL residual g(x, VC) and dg/dVC.
+   - solve_vc()           : Adaptive bracketing + safeguarded Newton-bisection.
+   - _state_derivatives() : dx/dt from KCL at V1, VA, V2, VB (solves the 2x2
+                            C2--C3--CJC coupling analytically when CJC > 0).
+
+4. Time Integration
+   - simulate() : Implicit Radau solver (max_step = 20 us). Runs as a 4D
+                  Index-1 DAE when c_par=None, or as a regularised 5D stiff
+                  ODE (virtual VC--GND cap) when c_par > 0 as a cross-check.
+                  Returns dict keys: t, vc, v1, v2, vb, va, residual.
+
+5. LTspice I/O & Quick Checks
+   - load_ltspice_export()         : Reads tab/comma .txt/.csv exports with
+                                     lowercased headers (UTF-8 / Latin-1).
+   - audit_ltspice_device_models() : Checks static device equations directly
+                                     on LTspice waveforms (~20k strided rows);
+                                     accepts either i(d1) or i(d3).
+   - extract_troughs()             : Local-minimum finder via median(diff(t))
+                                     (interpolate non-uniform exports first).
+
+6. CLI Entry Point
+   - main() : Runs standalone sims, LTspice overlays, stiff-ODE cross-checks,
+              and model ablations (--pdf-ideal, --no-term-r, --with-cjc).
+              Optionally writes a compressed .npz (--save-npz) and 3-panel
+              summary figure (--save-fig, --no-show).
+
+Interactions With Other Scripts
+-------------------------------
+This module sits at the base of the oscillator analysis pipeline and does not
+import from any sibling scripts:
+  - oscillator_utils.py : Imports CircuitParams, bjt_currents, cjc_cap,
+                          diode_branch, and simulate (as simulate_frozen, for
+                          parity checks). Mirrors the KCL/RHS equations in
+                          eval_supernode() and state_derivatives_cached() so
+                          device calls are evaluated once per Newton/RHS step.
+  - lyapunov_qr.py      : Imports CircuitParams, _gp_core, _state_derivatives,
+                          diode_branch, and solve_vc (_state_derivatives and
+                          solve_vc only inside verify_analytical_jacobian()).
+                          Mirrors the 2x2 RB/RE/RC Newton solve and CJC formula
+                          for exact analytical derivatives.
+  - rosenstein_audit.py : Imports load_ltspice_export for optional LTspice
+                          comparison runs; otherwise consumes cached outputs
+                          via oscillator_utils.
+  - nominal_invariants.py, bifurcation_r7.py : Do not import twin_t_dae.py
+                          directly; both go through oscillator_utils.py.
+  - Saved .npz outputs  : --save-npz writes the dict returned by simulate()
+                          (t, vc, v1, v2, vb, va, residual). Standalone
+                          LTspice .txt/.csv exports are loaded via
+                          load_ltspice_export().
+  - Full-chain bitstream extraction scripts read LTspice .raw output directly
+    and do not depend on this standalone solver.
+
+Some Notes
+----------
+- Post-burn-in VC reconstruction in simulate() seeds t_eval[0] with vc0 (t = 0);
+  adaptive bracketing handles this cleanly at the cost of a couple of extra
+  Newton steps on the first saved point.
+- _gp_core() and _state_derivatives() carry leading underscores despite being
+  imported by lyapunov_qr.py; keep their signatures stable if refactoring.
+  Any topology or KCL edits here must also be mirrored in oscillator_utils.py
+  (eval_supernode, state_derivatives_cached) and lyapunov_qr.py
+  (bjt_full_jacobian, cjc_and_deriv, analytical_jacobian).
+- The BJT's CJE/VJE/MJE, TF/TR, CJS, XCJC split, the diode's Cjo/TT/BV, and
+  thermal drift terms are intentionally omitted.
 """
 
-# ==============================================================================
-# Imports
-# ==============================================================================
-
 from __future__ import annotations
+
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,98 +126,81 @@ from scipy.integrate import solve_ivp
 from scipy.signal import find_peaks
 from scipy.special import wrightomega
 
-# ==============================================================================
-# Constants & Parameters
-# ==============================================================================
-
-# Fundamental SI constants (2019 exact definitions)
 K_B = 1.380649e-23      # Boltzmann constant [J/K]
 Q_E = 1.602176634e-19   # Elementary charge [C]
 
 
 @dataclass
 class CircuitParams:
-    """
-    Component, semiconductor, and regime parameters for the Twin-T oscillator.
+    """Component and SPICE device parameters in SI units (full-chain numbering)."""
 
-    Passive reference designators follow the full-chain .asc (see module
-    docstring for standalone mapping). All values are in SI units.
-    """
+    VCC: float = 5.0
 
-    VCC: float = 5.0        # Supply rail [V]
+    # Twin-T core and damping branch (Ohm, F)
+    R1: float = 120e3       # VB -- V1
+    R2: float = 120e3       # VC -- V1
+    R3: float = 220.0       # V2 -- GND
+    R4: float = 6.8e3       # VCC -- VC
+    R5: float = 10e3        # VA -- GND
+    R7: float = 10e3        # VC -- D3 anode
+    C1: float = 12e-9       # V1 -- GND
+    C2: float = 3.3e-9      # VC -- V2
+    C3: float = 3.3e-9      # V2 -- VB
+    C4: float = 90e-12      # VC -- VA
 
-    # Twin-T & damping network (Ohm, F)
-    R1: float = 120e3       # VB -- V1 (feedback path)
-    R2: float = 120e3       # VC -- V1 (Twin-T parallel-series branch)
-    R3: float = 220.0       # V2 -- GND (Twin-T parallel leg)
-    R4: float = 6.8e3       # VCC -- VC (collector pull-up)
-    R5: float = 10e3        # VA -- GND (high-frequency damping load)
-    R7: float = 10e3        # VC -- D3 anode (series with D3 to node V1)
-    C1: float = 12e-9       # V1 -- GND (Twin-T parallel cap)
-    C2: float = 3.3e-9      # VC -- V2 (Twin-T series cap)
-    C3: float = 3.3e-9      # V2 -- VB (Twin-T series cap)
-    C4: float = 90e-12      # VC -- VA (AC-coupled damping cap)
-
-    # Junction temperature [C], fixed at LTspice default (tnom = temp = 27 C).
-    # Thermal drift is out of scope, so SPICE thermal terms (XTB, EG, XTI) are omitted.
+    # Fixed at LTspice default (tnom = temp = 27 C); thermal drift terms
+    # (XTB, EG, XTI) aren't modelled here.
     T_C: float = 27.0
 
-    # Q1: BC547C (NXP Gummel-Poon parameters copied verbatim from LTspice standard.bjt).
-    # RB == RBM == 1 Ohm in standard.bjt, so current-dependent RB modulation is not needed.
-    # Omitted secondary terms: CJE/VJE/MJE, TF (XTF/VTF/ITF/PTF), TR, CJS, and XCJC split
-    # (CJC is lumped externally across VB--VC; Run 2 matches LTspice envelopes to < 0.25%).
+    # Q1: BC547C parameters copied from LTspice standard.bjt.
+    # RB == RBM == 1 Ohm, so current-dependent base resistance drops out.
+    # Left out: CJE/VJE/MJE, TF/TR, CJS, and XCJC (CJC is lumped across VB--VC,
+    # which already tracks LTspice envelopes to < 0.25%).
     IS_Q: float = 4.679e-14     # Transport saturation current [A]
-    NF_Q: float = 1.01          # Forward emission coefficient [-]
-    ISE_Q: float = 2.642e-15    # B-E leakage/recombination saturation current [A]
-    NE_Q: float = 1.581         # B-E leakage emission coefficient [-]
-    BF_Q: float = 458.7         # Ideal maximum forward current gain [-]
-    IKF_Q: float = 0.1371       # Forward high-level injection knee current [A]
+    NF_Q: float = 1.01          # Forward emission coefficient
+    ISE_Q: float = 2.642e-15    # B-E recombination saturation current [A]
+    NE_Q: float = 1.581         # B-E recombination emission coefficient
+    BF_Q: float = 458.7         # Ideal max forward beta
+    IKF_Q: float = 0.1371       # Forward high-injection knee current [A]
     VAF_Q: float = 52.64        # Forward Early voltage [V]
-    NR_Q: float = 1.019         # Reverse emission coefficient [-]
-    ISC_Q: float = 2.337e-14    # B-C leakage/recombination saturation current [A]
-    NC_Q: float = 1.164         # B-C leakage emission coefficient [-]
-    BR_Q: float = 11.57         # Ideal maximum reverse current gain [-]
-    IKR_Q: float = 0.1144       # Reverse high-level injection knee-current [A]
+    NR_Q: float = 1.019         # Reverse emission coefficient
+    ISC_Q: float = 2.337e-14    # B-C recombination saturation current [A]
+    NC_Q: float = 1.164         # B-C recombination emission coefficient
+    BR_Q: float = 11.57         # Ideal max reverse beta
+    IKR_Q: float = 0.1144       # Reverse high-injection knee current [A]
     VAR_Q: float = 364.5        # Reverse Early voltage [V]
-    RB_Q: float = 1.0           # Base ohmic resistance [Ohm] (constant; RBM = RB)
+    RB_Q: float = 1.0           # Base ohmic resistance [Ohm]
     RE_Q: float = 0.2598        # Emitter ohmic resistance [Ohm]
     RC_Q: float = 1.0           # Collector ohmic resistance [Ohm]
     CJC_Q: float = 4.42e-12     # Zero-bias B-C depletion capacitance [F]
-    VJC_Q: float = 0.1994       # B-C built-in junction potential [V]
-    MJC_Q: float = 0.2782       # B-C junction grading coefficient [-]
-    FC_Q: float = 0.7936        # Forward-bias depletion linearisation-factor [-]
+    VJC_Q: float = 0.1994       # B-C built-in potential [V]
+    MJC_Q: float = 0.2782       # B-C grading coefficient
+    FC_Q: float = 0.7936        # Forward-bias depletion linearisation factor
 
-    # D3: 1N4148
-    # OnSemi static parameters copied verbatim from LTspice standard.dio.
-    # Omitted secondary terms: junction capacitance, transit time, and reverse breakdown.
+    # D3: 1N4148 static parameters from LTspice standard.dio (no Cjo/TT/BV).
     IS_D: float = 2.52e-9       # Saturation current [A]
-    N_D: float = 1.752          # Emission coefficient [-]
+    N_D: float = 1.752          # Emission coefficient
     RS_D: float = 0.568         # Series ohmic resistance [Ohm]
 
-    # Model-fidelity toggles used to reproduce the Run 0 -> Run 2 ablation study.
-    # Note: include_cjc defaults to False for CLI backwards compatibility (--with-cjc);
-    # pass include_cjc=True explicitly when calling the frozen Run 2 model from Python.
-    include_soft_sat: bool = True   # Reverse-active injection (I_R, ISC)
-    include_recomb: bool = True     # Nonideal B-E / B-C recombination (ISE, ISC)
+    # Model-fidelity toggles used for the ablation study (ideal -> +RB/RE/RC -> +CJC).
+    # include_cjc stays False by default so older CLI commands keep working;
+    # pass include_cjc=True explicitly from Python for the full validated model.
+    include_soft_sat: bool = True   # Reverse injection (I_R, ISC)
+    include_recomb: bool = True     # Non-ideal B-E / B-C recombination (ISE, ISC)
     include_gp_qb: bool = True      # Base-charge factor qb (Early + high-injection)
-    include_term_r: bool = True     # Internal terminal resistances (RB, RE, RC)
+    include_term_r: bool = True     # Internal RB, RE, RC drops
     include_cjc: bool = False       # Lumped B-C depletion capacitance (CJC)
 
     @property
     def VT(self) -> float:
-        """Thermal voltage k_B * T / q [V] (~25.865 mV at 27 C)."""
+        """Thermal voltage kT/q [V] (~25.865 mV at 27 C)."""
         return K_B * (self.T_C + 273.15) / Q_E
 
-# ==============================================================================
-# Device Models (BC547C Gummel-Poon, CJC, 1N4148 Lambert-W)
-# ==============================================================================
+
+# --- Device models (BC547C Gummel-Poon, CJC, 1N4148 Lambert-W) ---
 
 def _safe_exp(u: float, u_max: float = 45.0) -> tuple[float, float]:
-    """
-    C1-smooth exponential exp(u) and derivative d/du, with linear continuation
-    above u_max to prevent floating-point overflow during Newton bracketing.
-    For u < -500, exp(u) < 1e-217 and is (quite!) safely flushed to zero.
-    """
+    """exp(u) and its derivative, linearised past u_max to stop Newton overflows."""
     if u < -500.0:
         return 0.0, 0.0
     if u <= u_max:
@@ -135,9 +212,8 @@ def _safe_exp(u: float, u_max: float = 45.0) -> tuple[float, float]:
 
 def cjc_cap(v_bc: float, p: CircuitParams) -> float:
     """
-    SPICE BC547C B-C depletion capacitance as a function of v_bc = V_B - V_C.
-    Uses standard C1-continuous linear continuation above v_fc = FC * VJC, so the
-    capacitance remains finite and smooth under forward B-C bias (soft saturation).
+    SPICE B-C depletion capacitance at v_bc = V_B - V_C, using standard C1
+    linear continuation above FC * VJC so it stays bounded in soft saturation.
     """
     if not p.include_cjc:
         return 0.0
@@ -153,15 +229,14 @@ def cjc_cap(v_bc: float, p: CircuitParams) -> float:
 
 def diode_branch(v_diff: float, p: CircuitParams) -> tuple[float, float]:
     """
-    Exact closed-form current I_DB [A] and conductance dI_DB/d(v_diff) [S] for
-    the series branch R7 + D3 (1N4148 with ohmic RS_D), where v_diff = VC - V1.
+    Exact current [A] and conductance [S] for R7 in series with D3 (including RS_D),
+    where v_diff = VC - V1.
 
-    Rearranging the Shockley loop equation yields u + ln(u) = z, with
+    The Shockley loop rearranges to u + ln(u) = z, with
         r_eff = R7 + RS_D,   nv = N_D * VT,   k = (IS_D * r_eff) / nv,
         z = ln(k) + (v_diff + IS_D * r_eff) / nv,   u = (I_DB + IS_D) * r_eff / nv.
-    Solving u = wrightomega(z) avoids overflow of lambertw(exp(z)) at high bias, 
-    which previously proved to be problematic; differentiating via 
-    omega'(z) = omega / (1 + omega) gives dI_DB/d(v_diff).
+    Using wrightomega(z) avoids the float64 overflow you get from lambertw(exp(z))
+    under strong forward bias; omega'(z) = omega / (1 + omega) gives dI_DB/dv.
     """
     r_eff = p.R7 + p.RS_D
     nv = p.N_D * p.VT
@@ -177,19 +252,17 @@ def _gp_core(
     v_be: float, v_bc: float, p: CircuitParams
 ) -> tuple[float, float, float, float, float, float]:
     """
-    Intrinsic static Gummel-Poon currents (I_C, I_B) [A] and the exact partial
-    derivatives (dI_C/dv_be, dI_C/dv_bc, dI_B/dv_be, dI_B/dv_bc) [S] at the
-    internal junction voltages (v_be, v_bc) = (V_B'E', V_B'C').
+    Intrinsic static Gummel-Poon (I_C, I_B) [A] and partials wrt internal
+    junction voltages (v_be, v_bc) = (V_B'E', V_B'C') [S].
     """
     vt = p.VT
 
-    # Forward transport-current (always active)
     nf_vt = p.NF_Q * vt
     ef, def_du = _safe_exp(v_be / nf_vt)
     i_f = p.IS_Q * (ef - 1.0)
     dif_dvbe = p.IS_Q * def_du / nf_vt
 
-    # Reverse transport-injection (soft-saturation/B-C forward bias)
+    # Reverse injection (matters once Q1 enters soft saturation)
     if p.include_soft_sat:
         nr_vt = p.NR_Q * vt
         er, der_du = _safe_exp(v_bc / nr_vt)
@@ -198,12 +271,9 @@ def _gp_core(
         i_r_base = i_r / p.BR_Q
         dirb_dvbc = dir_dvbc / p.BR_Q
     else:
-        i_r = 0.0
-        dir_dvbc = 0.0
-        i_r_base = 0.0
-        dirb_dvbc = 0.0
+        i_r = dir_dvbc = i_r_base = dirb_dvbc = 0.0
 
-    # Non-ideal space-charge recombination (B-C term gated on include_soft_sat)
+    # Non-ideal recombination currents (B-C part follows include_soft_sat)
     if p.include_recomb:
         ne_vt = p.NE_Q * vt
         ee, dee_du = _safe_exp(v_be / ne_vt)
@@ -215,17 +285,12 @@ def _gp_core(
             i_bc_rec = p.ISC_Q * (ec - 1.0)
             dibc_dvbc = p.ISC_Q * dec_du / nc_vt
         else:
-            i_bc_rec = 0.0
-            dibc_dvbc = 0.0
+            i_bc_rec = dibc_dvbc = 0.0
     else:
-        i_be_rec = 0.0
-        dibe_dvbe = 0.0
-        i_bc_rec = 0.0
-        dibc_dvbc = 0.0
+        i_be_rec = dibe_dvbe = i_bc_rec = dibc_dvbc = 0.0
 
-    # Base-charge factor qb = (q1/2)*(1 + sqrt(1+4*q2)):
-    # q1 models Early base-width modulation; q2 models high-level injection.
-    # Clamps serve to protect wide Newton trial-steps, and importantly, are never hit on the attractor.
+    # Base-charge factor qb = (q1/2) * (1 + sqrt(1 + 4*q2)): Early effect + high injection.
+    # Clamps only guard wild Newton trial steps; neither triggers on the attractor.
     if p.include_gp_qb:
         inv_q1 = 1.0 - v_bc / p.VAF_Q - v_be / p.VAR_Q
         if inv_q1 > 1e-3:
@@ -233,18 +298,14 @@ def _gp_core(
             dq1_dvbe = (q1 * q1) / p.VAR_Q
             dq1_dvbc = (q1 * q1) / p.VAF_Q
         else:
-            q1 = 1000.0
-            dq1_dvbe = 0.0
-            dq1_dvbc = 0.0
+            q1, dq1_dvbe, dq1_dvbc = 1000.0, 0.0, 0.0
         q2_raw = i_f / p.IKF_Q + i_r / p.IKR_Q
         if q2_raw > 0.0:
             q2 = q2_raw
             dq2_dvbe = dif_dvbe / p.IKF_Q
             dq2_dvbc = dir_dvbc / p.IKR_Q
         else:
-            q2 = 0.0
-            dq2_dvbe = 0.0
-            dq2_dvbc = 0.0
+            q2 = dq2_dvbe = dq2_dvbc = 0.0
         s = float(np.sqrt(1.0 + 4.0 * q2))
         qb = 0.5 * q1 * (1.0 + s)
         dqb_dvbe = 0.5 * dq1_dvbe * (1.0 + s) + q1 * (dq2_dvbe / s)
@@ -260,7 +321,6 @@ def _gp_core(
         dict_dvbe = dif_dvbe
         dict_dvbc = -dir_dvbc
 
-    # Assemble terminal currents and the exact conductances
     i_c = i_ct - i_r_base - i_bc_rec
     i_b = i_f / p.BF_Q + i_be_rec + i_r_base + i_bc_rec
     dic_dvbe = dict_dvbe
@@ -274,16 +334,15 @@ def bjt_currents(
     vb: float, vc: float, p: CircuitParams
 ) -> tuple[float, float, float, float]:
     """
-    Static Gummel-Poon terminal currents and derivatives (I_C, I_B, dI_C/dV_C,
-    dI_B/dV_C) evaluated at fixed state x (so dV_B/dV_C = 1 and
-    v_bc_ext = V_B - V_C = -(x2 + x3) is constant).
+    Terminal (I_C, I_B, dI_C/dV_C, dI_B/dV_C) at fixed state x, where dV_B/dV_C = 1
+    and v_bc_ext = V_B - V_C = -(x2 + x3) stays constant.
 
-    When p.include_term_r is True, resolves internal drops across RB, RE, RC
-    (grounded emitter) with damped 2x2 Newton on:
+    With include_term_r enabled, a damped 2x2 Newton solves the internal drops
+    across RB, RE, RC (grounded emitter):
         r1 = v_be - vb       + I_B * RB + (I_C + I_B) * RE = 0
         r2 = v_bc - v_bc_ext + I_B * RB - I_C * RC         = 0
     Implicit differentiation at fixed x gives dr/dV_C = [-1, 0]^T, so
-    [dv_be/dV_C, dv_bc/dV_C]^T = J^{-1} [1, 0]^T = [j22, -j21]^T / det(J).
+    [dv_be/dV_C, dv_bc/dV_C]^T = [j22, -j21]^T / det(J).
     """
     v_bc_ext = vb - vc
     if not p.include_term_r:
@@ -291,9 +350,8 @@ def bjt_currents(
         return i_c, i_b, dic_dvbe, dib_dvbe
 
     rb, re, rc = p.RB_Q, p.RE_Q, p.RC_Q
-    # Warm-start internal voltages at external terminal voltages (drops are < ~1 mV)
-    v_be = vb
-    v_bc = v_bc_ext
+    # Terminal drops are < ~1 mV here, so the external voltages are a great initial guess
+    v_be, v_bc = vb, v_bc_ext
     for _ in range(25):
         i_c, i_b, dic_dbe, dic_dbc, dib_dbe, dib_dbc = _gp_core(v_be, v_bc, p)
         r1 = v_be - vb + i_b * rb + (i_c + i_b) * re
@@ -309,7 +367,6 @@ def bjt_currents(
         d_be = -(j22 * r1 - j12 * r2) / det
         d_bc = -(-j21 * r1 + j11 * r2) / det
 
-        # Halfing the line search on infinity-norm residual
         step = 1.0
         while step > 1e-4:
             vbe_n = v_be + step * d_be
@@ -317,7 +374,8 @@ def bjt_currents(
             ic_n, ib_n, _, _, _, _ = _gp_core(vbe_n, vbc_n, p)
             r1_n = vbe_n - vb + ib_n * rb + (ic_n + ib_n) * re
             r2_n = vbc_n - v_bc_ext + ib_n * rb - ic_n * rc
-            if max(abs(r1_n), abs(r2_n)) < norm0 or max(abs(r1_n), abs(r2_n)) < 1e-13:
+            norm_n = max(abs(r1_n), abs(r2_n))
+            if norm_n < norm0 or norm_n < 1e-13:
                 v_be, v_bc = vbe_n, vbc_n
                 break
             step *= 0.5
@@ -325,7 +383,6 @@ def bjt_currents(
             v_be += step * d_be
             v_bc += step * d_bc
 
-    # Implicit-function sensitivity of terminal currents wrt VC at fixed x
     i_c, i_b, dic_dbe, dic_dbc, dib_dbe, dib_dbc = _gp_core(v_be, v_bc, p)
     j11 = 1.0 + (rb + re) * dib_dbe + re * dic_dbe
     j12 = (rb + re) * dib_dbc + re * dic_dbc
@@ -338,24 +395,20 @@ def bjt_currents(
     dib_dvc = dib_dbe * dvbe_dvc + dib_dbc * dvbc_dvc
     return i_c, i_b, dic_dvc, dib_dvc
 
-# ==============================================================================
-# DAE Formulation & Algebraic Solver
-# ==============================================================================
+
+# --- DAE constraint, algebraic Newton, and state RHS ---
 
 def vc_constraint(vc: float, x: np.ndarray, p: CircuitParams) -> tuple[float, float]:
     """
-    Algebraic KCL constraint g(x, VC) = 0 [A] and exact derivative dg/dVC [S]
-    at fixed state x, formed by summing currents leaving the {VC, V2, VB, VA}
-    supernode (leaving = positive):
+    KCL residual g(x, VC) = 0 [A] and dg/dVC [S] on the {VC, V2, VB, VA} supernode
+    (currents leaving = positive):
 
         I_B - (x1 - VB)/R1 + V2/R3 + VA/R5 - (VCC - VC)/R4
             + I_C + I_DB + (VC - x1)/R2 = 0
 
-    Internal CJC displacement current flows strictly between VB and VC and
-    cancels out of this supernode sum. Because x1...x4 are held fixed,
-    dV2/dVC = dVB/dVC = dVA/dVC = d(VC - x1)/dVC = 1. Positive linear
-    conductances plus increasing device currents keep dg/dVC > 0 across the
-    operating range, giving a unique root, and thus a well-posed Index-1 DAE.
+    CJC sits strictly between VB and VC so its current cancels out of this sum.
+    At fixed x, all passive and active terms increase monotonically with VC,
+    so dg/dVC > 0 and there's a unique root.
     """
     x1, x2, x3, x4 = float(x[0]), float(x[1]), float(x[2]), float(x[3])
     v2 = vc - x2
@@ -396,16 +449,9 @@ def solve_vc(
     tol_v: float = 1e-12,
 ) -> float:
     """
-    Solve g(x, VC) = 0 for VC [V] using safeguarded 1D Newton-Raphson with
-    adaptive exponential bracketing (assuming g crosses from negative to positive).
-
-    During bracketing, the previous boundary is reused on each shift so only
-    one constraint evaluation is needed per step. Inside the bracket, Newton
-    steps are accepted only when dg/dVC > 0 and the iterate stays strictly
-    within (lo, hi); otherwise the step falls back to bisection. Terminates
-    when |g| < tol_i (0.1 pA) or when both step and bracket widths satisfy tol_v.
+    Solve g(x, VC) = 0 with adaptive bracketing followed by safeguarded Newton
+    (falls back to bisection whenever a step leaves (lo, hi) or dg/dVC <= 0).
     """
-    # Phase 1: expand bracket around warm-start guess until g(lo) <= 0 <= g(hi)
     lo = vc_guess - 0.1
     hi = vc_guess + 0.1
     g_lo, _ = vc_constraint(lo, x, p)
@@ -424,7 +470,6 @@ def solve_vc(
             g_hi, _ = vc_constraint(hi, x, p)
         step *= 2.0
 
-    # Phase 2: safeguarded Newton-bisection refinement
     vc = float(np.clip(vc_guess, lo, hi))
     for _ in range(60):
         g_val, dg_val = vc_constraint(vc, x, p)
@@ -445,21 +490,18 @@ def solve_vc(
 
 def _state_derivatives(x: np.ndarray, vc: float, p: CircuitParams) -> np.ndarray:
     """
-    Compute state derivatives dx/dt [V/s], given the state x and consistent VC(x).
+    Compute the state derivative dx/dt [V/s], given state x and consistent VC(x).
 
-    Node KCL balances give:
-        V1: C1 * dx1 = I_DB + (VC - x1)/R2 - (x1 - VB)/R1
-        VA: C4 * dx4 = VA / R5
-        V2: C2 * dx2 - C3 * dx3 = V2 / R3
-        VB: C3 * dx3 + (x1 - VB)/R1 = I_B + i_CJC
+    KCL at V1, VA, V2, VB gives:
+        C1 * dx1 = I_DB + (VC - x1)/R2 - (x1 - VB)/R1
+        C4 * dx4 = VA / R5
+        C2 * dx2 - C3 * dx3 = V2 / R3
+        C3 * dx3 + (x1 - VB)/R1 = I_B + i_CJC
 
-    Because C2--C3--CJC forms a closed capacitor loop, V_BC = VB - VC = -(x2 + x3),
-    so CJC introduces no fifth state variable. Since SPICE defines incremental
-    depletion capacitance CJC(v_bc) = dQ/dv_bc, i_CJC = -c_jc * (dx2 + dx3) with
-    no extra (dC/dv)*v term. Rearranging V2 and VB yields the 2x2 system:
-        [ C2,      -C3    ] [ dx2 ] = [      V2 / R3     ]
-        [ c_jc, C3 + c_jc ] [ dx3 ]   [ I_B - (x1-VB)/R1 ]
-    solved analytically below; setting c_jc = 0 recovers the decoupled form.
+    Because C2--C3--CJC closes a capacitor loop, V_BC = VB - VC = -(x2 + x3), so
+    no 5th state is needed. SPICE defines CJC = dQ/dv_bc incrementally, so
+    i_CJC = -c_jc * (dx2 + dx3) with no extra (dC/dv)*v term. That couples V2 and
+    VB into a 2x2 linear system solved directly below (c_jc = 0 decouples it).
     """
     x1, x2, x3, x4 = float(x[0]), float(x[1]), float(x[2]), float(x[3])
     v2 = vc - x2
@@ -480,9 +522,8 @@ def _state_derivatives(x: np.ndarray, vc: float, p: CircuitParams) -> np.ndarray
     dx4 = (va / p.R5) / p.C4
     return np.array([dx1, dx2, dx3, dx4], dtype=float)
 
-# ==============================================================================
-# Time Integration
-# ==============================================================================
+
+# --- Time integration ---
 
 def simulate(
     p: CircuitParams,
@@ -495,24 +536,16 @@ def simulate(
     atol: float = 1e-10,
 ) -> dict[str, np.ndarray]:
     """
-    Integrate the oscillator over t_span using SciPy's L-stable implicit Radau
-    solver; chosen for stiffness across fast RC/device corners against the
-    empirical ~0.42 ms period.
+    Integrate over t_span with SciPy's implicit Radau solver.
 
-    Two modes are supported:
-      - Index-1 DAE (c_par is None): evolves the 4D capacitor state x while
-        solving g(x, VC) = 0 at every RHS evaluation via solve_vc().
-      - Stiff ODE (c_par > 0 [F]): adds a virtual parasitic capacitor VC--GND,
-        turning the supernode KCL g(x, VC) + c_par * dVC/dt = 0 into a 5D ODE
-        with dVC/dt = -g(x, VC) / c_par (singular perturbation check).
-
-    max_step = 20 us guarantees >= ~21 steps per cycle, so that adaptive stepping 
-    does not skip narrow turn-on corners. Returns node voltages [V] and KCL 
-    residuals [A] evaluated on t_eval.
+    If c_par is None, solves the 4D Index-1 DAE by calling solve_vc() inside
+    the RHS. Passing c_par > 0 [F] adds a small parasitic VC--GND capacitor to
+    give a regularised 5D stiff ODE (dVC/dt = -g / c_par) as a cross-check.
+    max_step = 20 us keeps at least ~21 steps per ~0.42 ms cycle.
     """
     if c_par is None:
-        # Mutable single-element cell warm-starts Newton from the last VC value.
-        # Safe across Radau Jacobian probes/rejected steps due to adaptive bracketing.
+        # Warm-start Newton from the last solved VC (adaptive bracketing keeps
+        # Jacobian probes and rejected steps safe).
         vc_cache = [float(vc0)]
 
         def rhs(_t: float, x: np.ndarray) -> np.ndarray:
@@ -527,7 +560,6 @@ def simulate(
         if not sol.success:
             raise RuntimeError(f"DAE integration failed: {sol.message}")
 
-        # Reconstruct consistent VC and KCL residual at the requested output times
         x_arr = sol.y
         vc_arr = np.empty(len(sol.t), dtype=float)
         res_arr = np.empty(len(sol.t), dtype=float)
@@ -537,15 +569,13 @@ def simulate(
             vc_arr[idx] = guess
             res_arr[idx], _ = vc_constraint(guess, x_arr[:, idx], p)
     else:
-        # Regularized 5D stiff ODE: y = [x1, x2, x3, x4, VC]
         y0 = np.append(x0, vc0)
 
         def rhs_ode(_t: float, y: np.ndarray) -> np.ndarray:
             x, vc = y[:4], float(y[4])
             dx = _state_derivatives(x, vc, p)
             g_val, _ = vc_constraint(vc, x, p)
-            dvc = -g_val / c_par
-            return np.append(dx, dvc)
+            return np.append(dx, -g_val / c_par)
 
         sol = solve_ivp(
             rhs_ode, t_span, y0, method="Radau", t_eval=t_eval,
@@ -560,7 +590,6 @@ def simulate(
             [vc_constraint(float(vc_arr[i]), x_arr[:, i], p)[0] for i in range(len(sol.t))]
         )
 
-    # Recover physical node voltages from x = [V1, VC - V2, V2 - VB, VC - VA]
     v1 = x_arr[0]
     v2 = vc_arr - x_arr[1]
     vb = v2 - x_arr[2]
@@ -571,18 +600,10 @@ def simulate(
     }
 
 
-# ==============================================================================
-# LTspice I/O & Analysis Helpers
-# ==============================================================================
+# --- LTspice I/O and quick checks ---
 
 def load_ltspice_export(path: Path) -> dict[str, np.ndarray]:
-    """
-    Load an LTspice tab- (.txt) or comma-delimited (.csv) time-domain export.
-
-    Tries UTF-8 then Latin-1 (to handle legacy Windows encodings), detects the
-    delimiter from the header row, and lowercases column names for consistent
-    lookups across LTspice versions (e.g., 'time', 'v(vc)', 'ic(q1)', 'i(d1)').
-    """
+    """Load a tab- (.txt) or comma-delimited (.csv) LTspice export with lowercased headers."""
     for enc in ("utf-8", "latin-1"):
         try:
             with path.open("r", encoding=enc) as fh:
@@ -596,7 +617,6 @@ def load_ltspice_export(path: Path) -> dict[str, np.ndarray]:
     else:
         raise RuntimeError(f"Could not decode {path}")
 
-    # Preserve 2D shape if the export contains only a single data row
     if data.ndim == 1:
         data = data[None, :]
     return {name: data[:, col] for col, name in enumerate(headers)}
@@ -604,13 +624,10 @@ def load_ltspice_export(path: Path) -> dict[str, np.ndarray]:
 
 def audit_ltspice_device_models(lt: dict[str, np.ndarray], p: CircuitParams) -> None:
     """
-    Evaluate static Python device equations directly at LTspice node voltages
-    (downsampled uniformly to ~20,000 rows for speed).
-
-    This isolates DC/static equation fidelity from time-integration error;
-    dynamic displacement currents (e.g., BC547C CJC/CJE/TF, 1N4148 Cjo) are
-    omitted from the static check and appear directly in the reported residuals.
-    Supports both standalone ('i(d1)') and full-chain ('i(d3)') diode naming.
+    Evaluate the static Python device equations directly on LTspice waveforms
+    (~20k strided rows) to separate equation mismatch from integration error.
+    Dynamic junction currents (CJC/CJE/TF, diode Cjo) show up in the residuals.
+    Accepts either standalone ('i(d1)') or full-chain ('i(d3)') diode naming.
     """
     n = len(lt["time"])
     step = max(1, n // 20000)
@@ -641,31 +658,18 @@ def audit_ltspice_device_models(lt: dict[str, np.ndarray], p: CircuitParams) -> 
 
 def extract_troughs(t: np.ndarray, sig: np.ndarray, min_spacing_s: float = 0.22e-3) -> np.ndarray:
     """
-    Extract local minima (troughs) of sig using scipy.signal.find_peaks on -sig.
-
-    min_spacing_s = 0.22 ms sits just above half the nominal oscillation period
-    (T ~ 0.42 ms) to suppress intra-cycle ripples without skipping valid cycles.
-    Note: converts time spacing to sample index via median(diff(t)), which is
-    exact on uniform grids; interpolate non-uniform LTspice exports first if
-    strict minimum time separation is required around dense transients.
+    Find local minima spaced at least min_spacing_s apart (0.22 ms ~ T/2).
+    Uses median(diff(t)), so interpolate adaptive LTspice data onto a uniform
+    grid first if you need strict spacing around dense switching transients.
     """
     dt = float(np.median(np.diff(t)))
     dist = max(1, int(min_spacing_s / dt))
     idx, _ = find_peaks(-sig, distance=dist)
     return sig[idx]
 
-# ==============================================================================
-# CLI Entry Point
-# ==============================================================================
 
 def main() -> None:
-    """
-    Command-line interface for running standalone simulations, LTspice overlays,
-    and Run 0 -> Run 2 model-fidelity ablations.
-
-    Note: The frozen Run 2 physics requires passing --with-cjc explicitly
-    (include_cjc defaults to False for backwards-compatible ablation commands).
-    """
+    """CLI for standalone runs, LTspice overlays, and BJT-model ablations (--with-cjc for full model)."""
     ap = argparse.ArgumentParser(description="Twin-T chaotic oscillator index-1 DAE solver")
     ap.add_argument("--ltspice", type=Path, default=None, help="LTspice .txt/.csv export to overlay")
     ap.add_argument("--t-stop", type=float, default=0.15, help="Standalone simulation stop time [s]")
@@ -673,7 +677,7 @@ def main() -> None:
     ap.add_argument("--dt", type=float, default=2e-6, help="Uniform output sample step [s]")
     ap.add_argument("--c-par", type=float, default=None, help="Optional VC parasitic cap [F] for stiff ODE")
     ap.add_argument("--pdf-ideal", action="store_true", help="Disable soft-sat, recomb & GP qb")
-    ap.add_argument("--no-term-r", action="store_true", help="Disable internal BC547C RB, RE, RC (Run 0 ablation)")
+    ap.add_argument("--no-term-r", action="store_true", help="Disable internal BC547C RB, RE, RC")
     ap.add_argument("--with-cjc", action="store_true", help="Include BC547C B-C depletion capacitance CJC")
     ap.add_argument("--save-npz", type=Path, default=None, help="Optional path to save simulated signals")
     ap.add_argument("--save-fig", type=Path, default=None, help="Optional path to save overlay figure")
@@ -688,8 +692,6 @@ def main() -> None:
         include_cjc=args.with_cjc,
     )
 
-    # Seed initial state either from the first LTspice row (for time-domain
-    # shadowing checks) or near the nominal attractor with burn-in discarded.
     lt = None
     if args.ltspice is not None:
         lt = load_ltspice_export(args.ltspice)
@@ -707,16 +709,13 @@ def main() -> None:
         t_span = (0.0, args.t_stop)
         t_eval = np.arange(args.t_start, args.t_stop, args.dt)
 
-    # Map node voltages into DAE state vector x = [V1, VC - V2, V2 - VB, VC - VA]
     x0 = np.array([v1_0, vc0 - v2_0, v2_0 - vb_0, vc0 - va_0], dtype=float)
     sim = simulate(p, t_span, t_eval, x0, vc0, c_par=args.c_par)
 
-    # Quick cycle-count frequency estimate (resolution is ~1 / window_len, e.g.,
-    # 10 Hz over a 100 ms span). Exact period/FFT invariants live in Phase 1.
+    # Rough cycle-count frequency estimate (~10 Hz resolution over 100 ms).
     troughs_sim = extract_troughs(sim["t"], sim["vc"])
     f_est = (len(troughs_sim) - 1) / (sim["t"][-1] - sim["t"][0]) if len(troughs_sim) > 1 else 0.0
 
-    # Build self-documenting model label for console/run-log records
     bjt_parts = ["forward-active ideal" if args.pdf_ideal else "GP (soft-sat + recomb + qb)"]
     if p.include_term_r:
         bjt_parts.append("RB/RE/RC")
@@ -736,8 +735,6 @@ def main() -> None:
         args.save_npz.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(args.save_npz, **sim)
 
-    # Diagnostic 3-panel figure: initial 8 ms (overlay) or final 8 ms (standalone),
-    # V(v1)-V(v2) phase-space projection, and 1D V(vc) trough return map.
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.5), constrained_layout=True)
 
     if lt is not None:
