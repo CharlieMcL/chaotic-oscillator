@@ -29,3 +29,4 @@ venv/
 .idea/
 Thumbs.db
 .DS_Store
+data/r7-bifurcation-sweeps/
